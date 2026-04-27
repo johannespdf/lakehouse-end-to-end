@@ -1,0 +1,250 @@
+x-airflow-common: &airflow-common
+  image: lakehouse-airflow:2.9.3-spark-4.0.2
+  build:
+    context: ../airflow
+    dockerfile: Dockerfile
+  environment:
+    AIRFLOW_HOME: /opt/airflow
+    AIRFLOW__WEBSERVER__SECRET_KEY: "supersecretkey123"
+    AIRFLOW__WEBSERVER__WORKERS: 1
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
+    AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'false'
+    AIRFLOW__WEBSERVER__EXPOSE_CONFIG: 'true'
+    AIRFLOW__WEBSERVER__WEBSERVER_MASTER_TIMEOUT: '1800'
+    AIRFLOW__WEBSERVER__WEB_SERVER_WORKER_TIMEOUT: '1800'
+    AIRFLOW__CORE__DAGBAG_IMPORT_TIMEOUT: '1200'
+    AIRFLOW__DATABASE__SQL_ALCHEMY_POOL_SIZE: '5'
+    AIRFLOW__DATABASE__SQL_ALCHEMY_MAX_OVERFLOW: '10'
+    AIRFLOW__CORE__PARALLELISM: '1'
+    AIRFLOW__SCHEDULER__MAX_THREADS: '1'
+    AIRFLOW__CORE__MAX_ACTIVE_TASKS_PER_DAG: '1'
+    AIRFLOW__CORE__DAGS_FOLDER_STAT_INTERVAL: '10'
+    AIRFLOW__SCHEDULER__DAG_DIR_LIST_INTERVAL: '30'
+    AIRFLOW__WEBSERVER__RELOAD_ON_PLUGIN_CHANGE: 'false'
+    AIRFLOW__CORE__MIN_FILE_PROCESS_INTERVAL: '30'
+    AIRFLOW__CORE__DAG_FILE_PROCESSOR_TIMEOUT: '1200'
+    AIRFLOW_CONN_SPARK_DEFAULT: spark://spark-master:7077
+    JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
+    SPARK_HOME: /opt/spark
+    MINIO_ENDPOINT: ${MINIO_ENDPOINT:-http://minio:9000}
+    MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-minioadmin}
+    MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-minioadmin}
+    MINIO_BUCKET: ${MINIO_BUCKET:-lakehouse}
+  volumes:
+    - ../airflow/dags:/opt/airflow/dags
+    - ../spark/jobs:/opt/lakehouse/spark/jobs
+    - ../spark/jars:/opt/lakehouse/jars:ro
+    - ../scripts:/opt/lakehouse/scripts
+  depends_on:
+    postgres:
+      condition: service_healthy
+    spark-master:
+      condition: service_started
+  networks:
+    - lakehouse-net
+services:
+  minio:
+    image: minio/minio:RELEASE.2024-10-02T17-50-41Z
+    container_name: minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:-minioadmin}
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio-data:/data
+    networks:
+      - lakehouse-net
+
+  minio-init:
+    image: minio/mc:RELEASE.2024-09-16T17-43-14Z
+    container_name: minio-init
+    entrypoint: ["/bin/sh", "/init-minio.sh"]
+    depends_on:
+      - minio
+    volumes:
+      - ../minio/init-minio.sh:/init-minio.sh:ro
+    networks:
+      - lakehouse-net
+
+  hdfs-namenode:
+    image: bde2020/hadoop-namenode:2.0.0-hadoop3.2.1-java8
+    container_name: hdfs-namenode
+    environment:
+      CLUSTER_NAME: lakehouse
+      CORE_CONF_fs_defaultFS: hdfs://namenode:9000
+      HDFS_CONF_dfs_replication: 1
+    command: ["bash", "/init-namenode.sh"]
+    ports:
+      - "9870:9870"
+    volumes:
+      - namenode-data:/hadoop/dfs/name
+      - ../hdfs/conf/core-site.xml:/opt/hadoop-3.2.1/etc/hadoop/core-site.xml:ro
+      - ../hdfs/conf/hdfs-site.xml:/opt/hadoop-3.2.1/etc/hadoop/hdfs-site.xml:ro
+      - ../hdfs/init-namenode.sh:/init-namenode.sh:ro
+    networks:
+      lakehouse-net:
+        aliases:
+          - namenode
+
+  hdfs-datanode:
+    image: bde2020/hadoop-datanode:2.0.0-hadoop3.2.1-java8
+    container_name: hdfs-datanode
+    environment:
+      CORE_CONF_fs_defaultFS: hdfs://namenode:9000
+      HDFS_CONF_dfs_replication: 1
+      SERVICE_PRECONDITION: "namenode:9870"
+    depends_on:
+      - hdfs-namenode
+    volumes:
+      - datanode-data:/hadoop/dfs/data
+      - ../hdfs/conf/core-site.xml:/opt/hadoop-3.2.1/etc/hadoop/core-site.xml:ro
+      - ../hdfs/conf/hdfs-site.xml:/opt/hadoop-3.2.1/etc/hadoop/hdfs-site.xml:ro
+    networks:
+      - lakehouse-net
+
+  upload-portal:
+    build:
+      context: ../web-upload-app
+      dockerfile: Dockerfile
+    container_name: upload-portal
+    environment:
+      MINIO_ENDPOINT: ${MINIO_ENDPOINT:-minio:9000}
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-minioadmin}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-minioadmin}
+      MINIO_BUCKET: ${MINIO_BUCKET:-lakehouse}
+      AIRFLOW_URL: http://airflow-webserver:8080
+      AIRFLOW_USERNAME: ${AIRFLOW_USERNAME:-admin}
+      AIRFLOW_PASSWORD: ${AIRFLOW_PASSWORD:-admin}
+      DAG_ID: lakehouse_local_pipeline
+    ports:
+      - "8000:8000"
+    depends_on:
+      airflow-webserver:
+        condition: service_started
+      minio:
+        condition: service_started
+    networks:
+      - lakehouse-net
+
+  spark-master:
+    image: lakehouse-spark:4.0.2-iceberg-1.10.1
+    build:
+      context: ../spark
+      dockerfile: Dockerfile
+    container_name: spark-master
+    entrypoint: []
+    environment:
+      SPARK_CLASSPATH: /opt/spark/jars/iceberg-spark-runtime-4.0_2.13-1.10.1.jar
+      MINIO_ENDPOINT: ${MINIO_ENDPOINT:-http://minio:9000}
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-minioadmin}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-minioadmin}
+      MINIO_BUCKET: ${MINIO_BUCKET:-lakehouse}
+    command: >
+      /opt/spark/bin/spark-class
+      org.apache.spark.deploy.master.Master
+    ports:
+      - "7077:7077"
+      - "8080:8080"
+    volumes:
+      - ../spark/conf/core-site.xml:/opt/spark/conf/core-site.xml:ro
+      - ../spark/conf/spark-defaults.conf:/opt/spark/conf/spark-defaults.conf:ro
+      - ../spark/jobs:/opt/spark/jobs
+    networks:
+      - lakehouse-net
+
+  spark-worker:
+    image: lakehouse-spark:4.0.2-iceberg-1.10.1
+    build:
+      context: ../spark
+      dockerfile: Dockerfile
+    container_name: spark-worker
+    entrypoint: []
+    environment:
+      SPARK_CLASSPATH: /opt/spark/jars/iceberg-spark-runtime-4.0_2.13-1.10.1.jar
+      MINIO_ENDPOINT: ${MINIO_ENDPOINT:-http://minio:9000}
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-minioadmin}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-minioadmin}
+      MINIO_BUCKET: ${MINIO_BUCKET:-lakehouse}
+    command: >
+      /opt/spark/bin/spark-class
+      org.apache.spark.deploy.worker.Worker
+      spark://spark-master:7077
+    depends_on:
+      - spark-master
+    ports:
+      - "8081:8081"
+    volumes:
+      - ../spark/conf/core-site.xml:/opt/spark/conf/core-site.xml:ro
+      - ../spark/conf/spark-defaults.conf:/opt/spark/conf/spark-defaults.conf:ro
+    networks:
+      - lakehouse-net
+  postgres:
+    image: postgres:15
+    container_name: airflow-postgres
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U airflow"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    networks:
+      - lakehouse-net
+
+  airflow-init:
+    <<: *airflow-common
+    container_name: airflow-init
+    command: >
+      bash -c "airflow db migrate &&
+               airflow users create --username admin --firstname admin --lastname admin --role Admin --email admin@example.com --password admin || true"
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  airflow-webserver:
+    <<: *airflow-common
+    container_name: airflow-webserver
+    init: true
+    command: airflow webserver
+    ports:
+      - "8088:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      spark-master:
+        condition: service_started
+    networks:
+      - lakehouse-net
+
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: airflow-scheduler
+    init: true
+    command: airflow scheduler
+    depends_on:
+      postgres:
+        condition: service_healthy
+      spark-master:
+        condition: service_started
+    networks:
+      - lakehouse-net
+
+networks:
+  lakehouse-net:
+    driver: bridge
+
+volumes:
+  minio-data:
+  namenode-data:
+  datanode-data:
+  postgres-data:

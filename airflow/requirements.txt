@@ -1,0 +1,3 @@
+# Tidak ada dependency tambahan yang wajib untuk DAG saat ini.
+# Airflow base image + Spark binary yang dibundle di image sudah cukup
+# untuk menjalankan BashOperator -> spark-submit ke cluster Spark internal.

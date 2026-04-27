@@ -1,0 +1,4 @@
+__pycache__/
+dags/__pycache__/
+plugins/
+config/
